@@ -1481,89 +1481,64 @@ function preparePropertyTree(urn, guid, objectId, props) {
 
 function cleanupViewer() {
   // Clean up previous instance
-  if (MyVars.viewer && MyVars.viewer.model) {
+  if (MyVars.viewer && MyVars.viewer.getFirstModel()) {
     console.log("Unloading current model from Autodesk Viewer");
 
-    //MyVars.viewer.impl.unloadModel(MyVars.viewer.model);
-    //MyVars.viewer.impl.sceneUpdated(true);
     MyVars.viewer.tearDown();
     MyVars.viewer.setUp(MyVars.viewer.config);
   }
 }
 
-function setAecProfile(viewer) {
-  const aecProfileSettings = Object.assign(
-    {},
-    Autodesk.Viewing.ProfileSettings.AEC.settings
-  );
-  const profileSettings = {
-    name: "AEC",
-    settings: Object.assign(aecProfileSettings, {
-      [Autodesk.Viewing.Private.Prefs3D.AMBIENT_SHADOWS]: false,
-      [Autodesk.Viewing.Private.Prefs3D.ANTIALIASING]: true,
-      [Autodesk.Viewing.Private.Prefs3D.GROUND_SHADOW]: false,
-      [Autodesk.Viewing.Private.Prefs3D.GROUND_REFLECTION]: false
-    })
-  };
+// The Initializer must run once per page, before any viewer is created.
+// In v8 it returns a promise; the callback form is deprecated.
+var viewerInitPromise;
+function initViewerRuntime() {
+  if (!viewerInitPromise) {
+    // Feature flags must be set before the Initializer
+    Autodesk.Viewing.FeatureFlags.set('DS_ENDPOINTS', true);
 
-  const customProfile = new Autodesk.Viewing.Profile(aecProfileSettings);
-  // Updates viewer settings encapsulated witihn a Profile.
-  // This method will also load and unload extensions referenced by the Profile.
-  viewer.setProfile(customProfile);
+    viewerInitPromise = Autodesk.Viewing.Initializer({
+      env: "AutodeskProduction2",
+      api: "streamingV2", // + (getDerivativesRegion() === "EMEA" ? "_EU" : ""),
+      // Fresh token on every call, the viewer renews it using the expiry
+      getAccessToken: (onSuccess) => {
+        get2LegToken((token, expiry) => onSuccess(token, expiry));
+      }
+    });
+  }
+  return viewerInitPromise;
 }
 
-function initializeViewer(urn) {
+async function initializeViewer(urn) {
   cleanupViewer();
-
-  Autodesk.Viewing.FeatureFlags.set('DS_ENDPOINTS', true);
 
   console.log("Launching Autodesk Viewer for: " + urn);
 
-  get2LegToken((token, expiry) => {
-    var options = {
-      document: "urn:" + urn,
-      env: "AutodeskProduction2", //'AutodeskStaging', //'AutodeskProduction',
-      api: "streamingV2", // + (getDerivativesRegion() === "EMEA" ? "_EU" : ""),
-      accessToken: token
-      //getAccessToken: get2LegToken
-      //useConsolidation: false,
-      //consolidationMemoryLimit: 150 * 1024 * 1024,
-      //isAEC: false,
-      //api: 'fluent',
-      // env: 'FluentProduction'
+  await initViewerRuntime();
+
+  if (!MyVars.viewer) {
+    var viewerElement = document.getElementById("apsViewer");
+    var config = {
+      extensions: ['Autodesk.Viewing.MarkupsCore', 'Autodesk.Viewing.MarkupsGui', 'Autodesk.DocumentBrowser']
     };
-  
-    if (MyVars.viewer) {
-      loadDocument(MyVars.viewer, options.document);
-    } else {
-      var viewerElement = document.getElementById("apsViewer");
-      var config = {
-        extensions: ['Autodesk.Viewing.MarkupsCore', 'Autodesk.Viewing.MarkupsGui', 'Autodesk.DocumentBrowser'],
-        //experimental: ['webVR_orbitModel']
-        //environment: "AutodeskStaging"
-      };
-      MyVars.viewer = new Autodesk.Viewing.GuiViewer3D(viewerElement, config);
-      Autodesk.Viewing.Initializer(options, function() {
-        MyVars.viewer.start(); // this would be needed if we also want to load extensions
-        //setAecProfile(MyVars.viewer);  
-        loadDocument(MyVars.viewer, options.document);
-        addSelectionListener(MyVars.viewer);
-      });
-    }
-  })
+    MyVars.viewer = new Autodesk.Viewing.GuiViewer3D(viewerElement, config);
+    MyVars.viewer.start(); // this would be needed if we also want to load extensions
+    addSelectionListener(MyVars.viewer);
+  }
+
+  loadDocument(MyVars.viewer, "urn:" + urn);
 }
 
 function addSelectionListener(viewer) {
-  viewer.addEventListener(Autodesk.Viewing.SELECTION_CHANGED_EVENT, function(
+  viewer.addEventListener(Autodesk.Viewing.SELECTION_CHANGED_EVENT, async function(
     event
   ) {
     selectInHierarchyTree(event.dbIdArray);
 
     var dbId = event.dbIdArray[0];
     if (dbId) {
-      viewer.getProperties(dbId, function(props) {
-        console.log(props.externalId);
-      });
+      const props = await viewer.getFirstModel().getPropertiesAsync(dbId);
+      console.log(props.externalId);
     }
   });
 }
@@ -1644,18 +1619,13 @@ function showProgress(text, status) {
 }
 
 MyVars.getAllProps = async function() {
+  var model = MyVars.viewer.getFirstModel();
+  var tree = await model.getObjectTreeAsync();
   var propTree = {};
   var handled = [];
-  var getProps = async function(id, propNode) {
-    return new Promise(resolve => {
-      NOP_VIEWER.getProperties(id, props => {
-        resolve(props);
-      });
-    });
-  };
 
   var getPropsRec = async function(id, propNode) {
-    var props = await getProps(id, propNode);
+    var props = await model.getPropertiesAsync(id);
     handled.push(props.dbId);
     propNode["child_" + props.dbId] = props.properties;
 
@@ -1669,11 +1639,11 @@ MyVars.getAllProps = async function() {
     }
   };
 
-  await getPropsRec(NOP_VIEWER.model.getRootId(), propTree);
+  await getPropsRec(tree.getRootId(), propTree);
   console.log(propTree);
 };
 
-function getActiveConfigurationProperties(viewer) {
+async function getActiveConfigurationProperties(viewer) {
   var dbIds = viewer.getSelection();
 
   if (dbIds.length !== 1) {
@@ -1681,97 +1651,92 @@ function getActiveConfigurationProperties(viewer) {
     return;
   }
 
-  viewer.getProperties(dbIds[0], props => {
-    props.properties.forEach(prop => {
-      if (prop.displayName === "Active Configuration") {
-        viewer.getProperties(prop.displayValue, confProps => {
-          console.log(confProps);
-        });
-
-        return;
-      }
-    });
-  });
+  var model = viewer.getFirstModel();
+  var props = await model.getPropertiesAsync(dbIds[0]);
+  for (var prop of props.properties) {
+    if (prop.displayName === "Active Configuration") {
+      var confProps = await model.getPropertiesAsync(prop.displayValue);
+      console.log(confProps);
+      return;
+    }
+  }
 }
 
 // *******************************************
 // Property Inspector Extension
 // *******************************************
-function PropertyInspectorExtension(viewer, options) {
-  Autodesk.Viewing.Extension.call(this, viewer, options);
-  this.panel = null;
-}
-
-PropertyInspectorExtension.prototype = Object.create(
-  Autodesk.Viewing.Extension.prototype
-);
-PropertyInspectorExtension.prototype.constructor = PropertyInspectorExtension;
-
-PropertyInspectorExtension.prototype.load = function() {
-  if (this.viewer.toolbar) {
-    // Toolbar is already available, create the UI
-    this.createUI();
-  } else {
-    // Toolbar hasn't been created yet, wait until we get notification of its creation
-    this.onToolbarCreatedBinded = this.onToolbarCreated.bind(this);
-    this.viewer.addEventListener(
-      av.TOOLBAR_CREATED_EVENT,
-      this.onToolbarCreatedBinded
-    );
+class PropertyInspectorExtension extends Autodesk.Viewing.Extension {
+  constructor(viewer, options) {
+    super(viewer, options);
+    this.panel = null;
+    this.onToolbarCreated = this.onToolbarCreated.bind(this);
   }
-  return true;
-};
 
-PropertyInspectorExtension.prototype.onToolbarCreated = function() {
-  this.viewer.removeEventListener(
-    av.TOOLBAR_CREATED_EVENT,
-    this.onToolbarCreatedBinded
-  );
-  this.onToolbarCreatedBinded = null;
-  this.createUI();
-};
-
-PropertyInspectorExtension.prototype.createUI = function() {
-  var viewer = this.viewer;
-  var panel = this.panel;
-
-  // button to show the docking panel
-  var toolbarButtonShowDockingPanel = new Autodesk.Viewing.UI.Button(
-    "showPropertyInspectorPanel"
-  );
-  toolbarButtonShowDockingPanel.icon.classList.add("adsk-icon-properties");
-  toolbarButtonShowDockingPanel.container.style.color = "orange";
-  toolbarButtonShowDockingPanel.onClick = function(e) {
-    // if null, create it
-    if (panel == null) {
-      panel = new PropertyInspectorPanel(
-        viewer,
-        viewer.container,
-        "AllPropertiesPanel",
-        "All Properties"
+  load() {
+    if (this.viewer.toolbar) {
+      // Toolbar is already available, create the UI
+      this.createUI();
+    } else {
+      // Toolbar hasn't been created yet, wait until we get notification of its creation
+      this.viewer.addEventListener(
+        Autodesk.Viewing.TOOLBAR_CREATED_EVENT,
+        this.onToolbarCreated
       );
-      panel.showProperties(viewer.model.getRootId());
     }
-    // show/hide docking panel
-    panel.setVisible(!panel.isVisible());
-  };
+    return true;
+  }
 
-  toolbarButtonShowDockingPanel.addClass("propertyInspectorToolbarButton");
-  toolbarButtonShowDockingPanel.setToolTip("Property Inspector Panel");
+  onToolbarCreated() {
+    this.viewer.removeEventListener(
+      Autodesk.Viewing.TOOLBAR_CREATED_EVENT,
+      this.onToolbarCreated
+    );
+    this.createUI();
+  }
 
-  // SubToolbar
-  this.subToolbar = new Autodesk.Viewing.UI.ControlGroup(
-    "PropertyInspectorToolbar"
-  );
-  this.subToolbar.addControl(toolbarButtonShowDockingPanel);
+  createUI() {
+    var viewer = this.viewer;
+    var panel = this.panel;
 
-  viewer.toolbar.addControl(this.subToolbar);
-};
+    // button to show the docking panel
+    var toolbarButtonShowDockingPanel = new Autodesk.Viewing.UI.Button(
+      "showPropertyInspectorPanel"
+    );
+    toolbarButtonShowDockingPanel.icon.classList.add("adsk-icon-properties");
+    toolbarButtonShowDockingPanel.container.style.color = "orange";
+    toolbarButtonShowDockingPanel.onClick = async function(e) {
+      // if null, create it
+      if (panel == null) {
+        panel = new PropertyInspectorPanel(
+          viewer,
+          viewer.container,
+          "AllPropertiesPanel",
+          "All Properties"
+        );
+        var tree = await viewer.getFirstModel().getObjectTreeAsync();
+        panel.showProperties(tree.getRootId());
+      }
+      // show/hide docking panel
+      panel.setVisible(!panel.isVisible());
+    };
 
-PropertyInspectorExtension.prototype.unload = function() {
-  this.viewer.toolbar.removeControl(this.subToolbar);
-  return true;
-};
+    toolbarButtonShowDockingPanel.addClass("propertyInspectorToolbarButton");
+    toolbarButtonShowDockingPanel.setToolTip("Property Inspector Panel");
+
+    // SubToolbar
+    this.subToolbar = new Autodesk.Viewing.UI.ControlGroup(
+      "PropertyInspectorToolbar"
+    );
+    this.subToolbar.addControl(toolbarButtonShowDockingPanel);
+
+    viewer.toolbar.addControl(this.subToolbar);
+  }
+
+  unload() {
+    this.viewer.toolbar.removeControl(this.subToolbar);
+    return true;
+  }
+}
 
 Autodesk.Viewing.theExtensionManager.registerExtension(
   "PropertyInspectorExtension",
@@ -1779,15 +1744,21 @@ Autodesk.Viewing.theExtensionManager.registerExtension(
 );
 
 // *******************************************
-// Property Inspector Extension
+// Property Inspector Panel
 // *******************************************
+class PropertyInspectorPanel extends Autodesk.Viewing.UI.PropertyPanel {
+  constructor(viewer, container, id, title, options) {
+    super(container, id, title, options);
+    this.viewer = viewer;
+    this.breadcrumbsItems = [];
 
-function PropertyInspectorPanel(viewer, container, id, title, options) {
-  this.viewer = viewer;
-  this.breadcrumbsItems = [];
-  Autodesk.Viewing.UI.PropertyPanel.call(this, container, id, title, options);
+    viewer.addEventListener(
+      Autodesk.Viewing.SELECTION_CHANGED_EVENT,
+      this.onSelectionChanged.bind(this)
+    );
+  }
 
-  this.showBreadcrumbs = function() {
+  showBreadcrumbs() {
     // Create it if not there yet
     if (!this.breadcrumbs) {
       this.breadcrumbs = document.createElement("span");
@@ -1813,62 +1784,52 @@ function PropertyInspectorPanel(viewer, container, id, title, options) {
       this.breadcrumbs.appendChild(item);
     });
     this.breadcrumbs.appendChild(document.createTextNode("]"));
-  }; // showBreadcrumbs
+  }
 
-  this.showProperties = function(dbId) {
+  async showProperties(dbId) {
     this.removeAllProperties();
-
-    var that = this;
-    this.viewer.getProperties(dbId, props => {
-      props.properties.forEach(prop => {
-        that.addProperty(
-          prop.displayName + (prop.type === 11 ? "[dbId]" : ""),
-          prop.displayValue,
-          prop.displayCategory
-        );
-      });
-    });
 
     this.breadcrumbsItems.push(dbId);
     this.showBreadcrumbs();
-  }; // showProperties
 
-  this.onBreadcrumbClick = function(event) {
+    var props = await this.viewer.getFirstModel().getPropertiesAsync(dbId);
+    props.properties.forEach(prop => {
+      this.addProperty(
+        prop.displayName + (prop.type === 11 ? "[dbId]" : ""),
+        prop.displayValue,
+        prop.displayCategory
+      );
+    });
+  }
+
+  onBreadcrumbClick(event) {
     var dbId = parseInt(event.currentTarget.text);
     var index = this.breadcrumbsItems.indexOf(dbId);
     this.breadcrumbsItems = this.breadcrumbsItems.splice(0, index);
 
     this.showProperties(dbId);
-  }; // onBreadcrumbClicked
+  }
 
   // This is overriding the default property click handler
   // of Autodesk.Viewing.UI.PropertyPanel
-  this.onPropertyClick = function(property) {
+  onPropertyClick(property) {
     if (!property.name.includes("[dbId]")) {
       return;
     }
 
     var dbId = property.value;
     this.showProperties(dbId);
-  }; // onPropertyClick
+  }
 
-  this.onSelectionChanged = function(event) {
+  async onSelectionChanged(event) {
     var dbId = event.dbIdArray[0];
 
     if (!dbId) {
-      dbId = this.viewer.model.getRootId();
+      var tree = await this.viewer.getFirstModel().getObjectTreeAsync();
+      dbId = tree.getRootId();
     }
 
     this.breadcrumbsItems = [];
     this.showProperties(dbId);
-  }; // onSelectionChanged
-
-  viewer.addEventListener(
-    Autodesk.Viewing.SELECTION_CHANGED_EVENT,
-    this.onSelectionChanged.bind(this)
-  );
-} // PropertyInspectorPanel
-PropertyInspectorPanel.prototype = Object.create(
-  Autodesk.Viewing.UI.PropertyPanel.prototype
-);
-PropertyInspectorPanel.prototype.constructor = PropertyInspectorPanel;
+  }
+}
