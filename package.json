@@ -28,5 +28,10 @@
     "nodemon": "nodemon start.js --ignore www/"
   },
   "author": "Autodesk Partner Development",
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "request": {
+      "form-data": "^2.5.4"
+    }
+  }
 }
